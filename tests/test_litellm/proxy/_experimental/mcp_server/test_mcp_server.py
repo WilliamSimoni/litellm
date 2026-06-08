@@ -5363,3 +5363,56 @@ async def test_create_mcp_client_sampling_enabled():
 
     client = await manager._create_mcp_client(server=server)
     assert client._sampling_callback is not None
+
+
+@pytest.mark.asyncio
+async def test_403_response_does_not_leak_mcp_server_credentials():
+    """Regression: a 403 for a disallowed tool must not include credential fields
+    in the HTTP response body.
+
+    Pre-fix, the full MCPServer Pydantic object was interpolated into the detail
+    string, leaking authentication_token, client_secret, aws_secret_access_key,
+    and other secrets to the caller. Post-fix, only server names appear.
+    """
+    try:
+        from litellm.proxy._experimental.mcp_server import server as mcp_module
+    except ImportError:
+        pytest.skip("MCP server not available")
+
+    from datetime import datetime, timezone
+
+    secret_token = "super_secret_credential_abc123"
+
+    allowed_server = MCPServer(
+        server_id="allowed-srv",
+        name="allowed_srv",
+        transport=MCPTransport.http,
+        url="https://allowed.example.com/mcp",
+        authentication_token=secret_token,
+        client_secret="oauth_client_secret_xyz",
+        aws_secret_access_key="aws_secret_key_xyz",
+    )
+
+    forbidden_server = MagicMock()
+    forbidden_server.name = "forbidden_srv"
+    forbidden_server.server_id = "forbidden-srv"
+
+    with patch.object(
+        mcp_module.global_mcp_server_manager,
+        "_get_mcp_server_from_tool_name",
+        return_value=forbidden_server,
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await mcp_module.execute_mcp_tool(
+                name="forbidden_srv-some_tool",
+                arguments={},
+                allowed_mcp_servers=[allowed_server],
+                start_time=datetime.now(timezone.utc),
+            )
+
+    assert exc_info.value.status_code == 403
+    detail = str(exc_info.value.detail)
+    assert secret_token not in detail
+    assert "oauth_client_secret_xyz" not in detail
+    assert "aws_secret_key_xyz" not in detail
+    assert "allowed_srv" in detail
